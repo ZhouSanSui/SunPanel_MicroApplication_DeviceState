@@ -2,10 +2,10 @@ import { html } from 'lit';
 import { SunPanelWidgetElement } from '@sun-panel/micro-app';
 
 import { INTERVAL_DEFAULT, INTERVAL_MIN } from '../constants/limits.js';
-import { DEFAULT_LEFT_ITEMS, DEFAULT_RIGHT_ITEMS, isSwitchMode } from '../constants/options.js';
+import { DEFAULT_LEFT_ITEMS, DEFAULT_RIGHT_ITEMS, isSwitchMode, KOMARI_STALE_MS } from '../constants/options.js';
 import {
   iconCpu, iconDisk, iconGpu, iconLoad, iconMemory, iconNetwork, iconPlatformDsm,
-  iconPlatformPve, iconPlatformWin, iconTemp,
+  iconPlatformKomari, iconPlatformPve, iconPlatformWin, iconTemp,
 } from '../constants/icons.js';
 import {
   formatBytes, formatDuration, formatSpeed, formatSpeedOrNull, formatTraffic,
@@ -23,7 +23,7 @@ import {
 import { aggCss, cardCss, widgetCss } from '../styles/widget.css.js';
 
 /**
- * 设备状态墙小部件：按实例渲染 PVE / DSM / Windows 状态卡片。
+ * 设备状态墙小部件：按实例渲染 PVE / DSM / Windows / Komari 状态卡片。
  */
 export class ServerMonitorWidget extends SunPanelWidgetElement {
   static properties = {
@@ -158,7 +158,7 @@ export class ServerMonitorWidget extends SunPanelWidgetElement {
     r.errMsg = '';
     r._ts = Date.now();
     try {
-      s.type === 'pve' ? await this._fetchPve(c, s, r, idx) : s.type === 'dsm' ? await this._fetchDsm(c, s, r) : s.type === 'win' ? await this._fetchWin(c, s, r) : (r.ready = -1, r.errMsg = '未知的接口类型');
+      s.type === 'pve' ? await this._fetchPve(c, s, r, idx) : s.type === 'komari' ? await this._fetchKomari(c, s, r, idx) : s.type === 'dsm' ? await this._fetchDsm(c, s, r) : s.type === 'win' ? await this._fetchWin(c, s, r) : (r.ready = -1, r.errMsg = '未知的接口类型');
       r.ready !== -1 && (r.ready = 1);
     } catch (e) {
       r.ready = -1;
@@ -273,6 +273,87 @@ export class ServerMonitorWidget extends SunPanelWidgetElement {
       trimMetrics(r.metrics);
     }
     if (r.upBase === null && _d.uptime != null) { r.upBase = parseFloat(_d.uptime); r.upStart = Date.now(); }
+  }
+  // Komari：取数只用两个公开接口——/api/nodes（节点静态信息）与 /api/recent/<uuid>?hours=1（最近上报记录）。
+  // 站点设为私有时需要 API Token：与 PVE 密钥共用「密钥」输入框和同一数据节点（<widgetId>_token_<idx>），
+  // 请求头为 Authorization: Bearer <token>；没存密钥就按公开站点匿名访问。
+  async _komariAuth(idx) {
+    try {
+      const v = await this.spCtx.api.dataNode.user.getByKey('widgetConfig', this.spCtx.widgetInfo.widgetId + '_token_' + idx);
+      const t = String(v == null ? '' : v).trim();
+      return t ? { Authorization: 'Bearer ' + t } : {};
+    } catch { return {}; /* 忽略：读不到密钥时按公开站点访问 */ }
+  }
+  async _fetchKomari(c, s, r, idx) {
+    const host = String(s.host || '').replace(/\/+$/, ''), uuid = String(s.uuid || '').trim();
+    if (!host || !uuid) {
+      r.ready = -1;
+      r.errMsg = '未填写接口或节点 UUID';
+      return;
+    }
+    const headers = await this._komariAuth(idx);
+    const get = url => this.spCtx.api.network.request({ request: { targetUrl: url, method: 'GET', headers } }).then(x => (x ? x.data : null)).catch(() => null);
+    // 地址回退：上次成功的地址优先 → 配置里的地址 → 同端口 127.0.0.1
+    const _hosts = parseHostList(host);
+    const _alt = loopbackHostOf(_hosts[0] || host);
+    if (_alt && _hosts.indexOf(_alt) < 0) _hosts.push(_alt);
+    const _order = (r._hostOk && _hosts.indexOf(r._hostOk) >= 0) ? [r._hostOk].concat(_hosts.filter(h => h !== r._hostOk)) : _hosts;
+    const _latest = rows => (Array.isArray(rows) ? rows : []).reduce((a, b) => String((a && a.updated_at) || '') >= String(b.updated_at || '') ? a : b, null);
+    let rec = null;
+    for (const _h of _order) {
+      const list = await get(`${_h}/api/recent/${encodeURIComponent(uuid)}?hours=1`);
+      if (list && Array.isArray(list.data)) { r._hostOk = _h; rec = _latest(list.data); break; }
+    }
+    if (!r._hostOk) r._hostOk = _order[0] || host;
+    if (!rec) {
+      r.ready = -1;
+      r.errMsg = '接口无响应或该节点近 1 小时没有上报记录';
+      return;
+    }
+    const ts = Date.parse(rec.updated_at);
+    if (isFinite(ts) && Date.now() - ts > KOMARI_STALE_MS) {
+      r.ready = -1;
+      r.errMsg = `数据已 ${Math.round((Date.now() - ts) / 60000)} 分钟未更新（agent 可能离线）`;
+      return;
+    }
+    // 节点静态信息按接口缓存 5 分钟：多台机器同属一个 Komari 时不重复拉取
+    const _base = r._hostOk, _nk = 'komari:' + _base;
+    const _cache = (this._nodeCache || (this._nodeCache = {}))[_nk];
+    let nodes = _cache && Date.now() - _cache.t < 300000 ? _cache.v : null;
+    if (!nodes) {
+      const nR = await get(`${_base}/api/nodes`);
+      nodes = nR && Array.isArray(nR.data) ? nR.data : [];
+      this._nodeCache[_nk] = { t: Date.now(), v: nodes };
+    }
+    const node = nodes.find(n => String((n && n.uuid) || '') === uuid) || null;
+    const _pct = (v, t) => (t > 0 ? Math.min(Math.max(v / t * 100, 0), 100) : 0)
+      , _cpu = toNumber(rec.cpu && rec.cpu.usage)
+      , _ram = rec.ram || {}, _sw = rec.swap || {}, _dsk = rec.disk || {}, _ld = rec.load || {}
+      , _net = rec.network || {}
+      , _ramT = toNumber(_ram.total), _swT = toNumber(_sw.total), _dskT = toNumber(_dsk.total)
+      , _netUp = toNumber(_net.up), _netDown = toNumber(_net.down);
+    r.staticInfo = [
+      { key: 'platform', label: '平台', value: 'Komari' },
+      { key: 'hostname', label: '主机名', value: (node && node.name) || uuid },
+      { key: 'uptime', label: '运行时间', value: '未知' },
+      { key: 'version', label: '系统版本', value: (node && node.os) || '未知' },
+      { key: 'kernel', label: '内核版本', value: (node && node.kernel_version) || '未知' },
+      { key: 'arch', label: '架构', value: (node && node.arch) || '未知' },
+      { key: 'model', label: '型号', value: (node && node.cpu_name) || '未知' },
+      { key: 'cores', label: 'CPU核心', value: node && node.cpu_cores ? node.cpu_cores + ' 核' : '未知' },
+    ];
+    r.metrics = [
+      { key: 'cpu', name: 'CPU', icon: iconCpu, value: ((_cpu || 0)).toFixed(1) + '%', percent: Math.min(_cpu || 0, 100), _ok: _cpu != null },
+      { key: 'memory', name: '内存', icon: iconMemory, value: `${Math.round(_pct(toNumber(_ram.used), _ramT))}%`, sub: `${formatBytes(_ram.used, 1)}/${formatBytes(_ram.total, 1)}`, percent: _pct(toNumber(_ram.used), _ramT), _ok: _ram.used != null && _ramT > 0 },
+      { key: 'disk', name: '磁盘', icon: iconDisk, value: `${Math.round(_pct(toNumber(_dsk.used), _dskT))}%`, sub: `${formatBytes(_dsk.used, 1)}/${formatBytes(_dsk.total, 1)}`, percent: _pct(toNumber(_dsk.used), _dskT), warn: isDiskWarn(c, _pct(toNumber(_dsk.used), _dskT)), _ok: _dsk.used != null && _dskT > 0 },
+      { key: 'swap', name: '交换分区', icon: iconMemory, value: `${Math.round(_pct(toNumber(_sw.used), _swT))}%`, sub: `${formatBytes(_sw.used, 1)}/${formatBytes(_sw.total, 1)}`, percent: _pct(toNumber(_sw.used), _swT), _ok: _swT > 0 },
+      { key: 'load', name: '负载', icon: iconLoad, value: [_ld.load1, _ld.load5, _ld.load15].map(toNumber).filter(v => v != null).join(', ') || '--', _ok: _ld.load1 != null },
+      // Komari 的 up / down 已是字节每秒的瞬时速率，无需像 PVE 那样对累计值做差分
+      { key: 'network', name: '网络', icon: iconNetwork, value: '', lines: [{ label: '上传', value: formatSpeedOrNull(_netUp == null ? null : _netUp / 1024) }, { label: '下载', value: formatSpeedOrNull(_netDown == null ? null : _netDown / 1024) }], percent: 0, _ok: _netUp != null || _netDown != null },
+      { key: 'traffic', name: '流量', icon: iconNetwork, value: '', lines: [{ label: '上传', value: formatTraffic(_net.totalUp) }, { label: '下载', value: formatTraffic(_net.totalDown) }], percent: 0, _ok: _net.totalUp != null || _net.totalDown != null },
+    ];
+    trimMetrics(r.metrics);
+    if (r.upBase === null && rec.uptime != null) { r.upBase = parseFloat(rec.uptime); r.upStart = Date.now(); }
   }
   async _fetchDsm(c, s, r) {
     const host = s.host
@@ -518,12 +599,12 @@ export class ServerMonitorWidget extends SunPanelWidgetElement {
     return () => rr.upRaw ? rr.upRaw : (rr.upBase === null || rr.upBase === undefined ? '未知' : formatUptime(rr.upBase + (Date.now() - rr.upStart) / 1e3));
   }
   _cardTitle(s) {
-    return s && s.name ? stripSequence(s.name) : s.type === 'pve' ? 'Proxmox VE' : s.type === 'dsm' ? '群晖' : '服务器状态';
+    return s && s.name ? stripSequence(s.name) : s.type === 'pve' ? 'Proxmox VE' : s.type === 'dsm' ? '群晖' : s.type === 'komari' ? 'Komari' : '服务器状态';
   }
   _platformInfo(s, accent) {
-    const _n = s && s.name ? stripSequence(s.name) : s.type === 'pve' ? 'Proxmox VE' : s.type === 'dsm' ? '群晖' : 'Windows';
+    const _n = s && s.name ? stripSequence(s.name) : s.type === 'pve' ? 'Proxmox VE' : s.type === 'dsm' ? '群晖' : s.type === 'komari' ? 'Komari' : 'Windows';
     const _cl = s && s.color ? s.color : '';
-    return s.type === 'pve' ? { icon: iconPlatformPve, name: _n, url: s.url || '', accent, color: _cl } : s.type === 'dsm' ? { icon: iconPlatformDsm, name: _n, url: s.url || '', accent, color: _cl } : { icon: iconPlatformWin, name: _n, url: s.platformUrl || '', accent, color: _cl };
+    return s.type === 'pve' ? { icon: iconPlatformPve, name: _n, url: s.url || '', accent, color: _cl } : s.type === 'dsm' ? { icon: iconPlatformDsm, name: _n, url: s.url || '', accent, color: _cl } : s.type === 'komari' ? { icon: iconPlatformKomari, name: _n, url: s.url || '', accent, color: _cl } : { icon: iconPlatformWin, name: _n, url: s.platformUrl || '', accent, color: _cl };
   }
   _goTo(n) {
     const arr = (this.spCtx.widgetInfo.config || {}).servers || [];

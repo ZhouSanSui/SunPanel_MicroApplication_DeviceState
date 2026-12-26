@@ -14,3 +14,5 @@ export const iconGpu = html`<svg viewBox="0 0 24 24" width="14" height="14" fill
 export const iconPlatformPve = html`<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v4H4zM4 11h16v8H4z"/><path d="M9 5v-2M15 5v-2"/></svg>`;
 export const iconPlatformDsm = html`<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>`;
 export const iconPlatformWin = html`<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 5.5l6.2-.9v6H4zM12 4.3l8-1.1v7.3h-8zM4 12.9h6.2v6L4 18zM12 12.9h8v7.1l-8-1.1z"/></svg>`;
+// Komari：监控面板里的折线趋势图
+export const iconPlatformKomari = html`<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 14.5l3-3.5 2.5 2.5 4.5-5.5"/></svg>`;
