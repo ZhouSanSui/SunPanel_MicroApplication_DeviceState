@@ -4,12 +4,20 @@ import { SunPanelPageElement } from '@sun-panel/micro-app';
 import { INTERVAL_DEFAULT, INTERVAL_MAX, INTERVAL_MIN } from '../constants/limits.js';
 import {
   DEFAULT_LEFT_ITEMS, DEFAULT_RIGHT_ITEMS, FALLBACK_LEFT_CAPS, FALLBACK_RIGHT_CAPS,
-  LEFT_ITEM_OPTIONS, RIGHT_ITEM_OPTIONS, SWITCH_MODES, isSwitchMode, switchModeLabel,
+  KOMARI_STALE_MS, LEFT_ITEM_OPTIONS, RIGHT_ITEM_OPTIONS, SWITCH_MODES, isSwitchMode, switchModeLabel,
 } from '../constants/options.js';
 import { loopbackHostOf, normalizeWinUrl, parseHostList } from '../utils/host.js';
 import { flattenLhmSensors, isLhmTree } from '../utils/lhm.js';
 import { selectedVolumes } from '../utils/volume.js';
 import { configCss } from '../styles/config.css.js';
+
+// Komari 数据节点里存的 API Token 可能以字符串或包装对象返回，统一剥出字符串值
+function unwrapDataNode(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  const inner = v && v.data;
+  return typeof inner === 'string' ? inner : inner && typeof inner.data === 'string' ? inner.data : '';
+}
 
 /**
  * 设备状态墙小部件的配置页：实例增删改、显示信息管理、取数地址与测试连接。
@@ -58,9 +66,9 @@ export class ServerMonitorConfig extends SunPanelPageElement {
     const raw = Array.isArray(i.servers) ? i.servers : [];
     const _cnt = {};
     this.servers = raw.map(s => {
-      const _t = s.type === 'pve' ? 'pve' : s.type === 'dsm' ? 'dsm' : 'win';
+      const _t = s.type === 'pve' ? 'pve' : s.type === 'dsm' ? 'dsm' : s.type === 'komari' ? 'komari' : 'win';
       _cnt[_t] = (_cnt[_t] || 0) + 1;
-      const _defName = _t === 'pve' ? 'Proxmox VE · ' + _cnt[_t] : _t === 'dsm' ? '群晖 · ' + _cnt[_t] : 'Windows · ' + _cnt[_t];
+      const _defName = _t === 'pve' ? 'Proxmox VE · ' + _cnt[_t] : _t === 'dsm' ? '群晖 · ' + _cnt[_t] : _t === 'komari' ? 'Komari · ' + _cnt[_t] : 'Windows · ' + _cnt[_t];
       const _defColor = ['#FF3B5F', '#FF9500', '#FFCC00', '#34C759', '#5AC8FA', '#5E5CE6', '#BF5AF2'][(_cnt[_t] - 1) % 7];
       return {
         type: _t, name: s.name || _defName, color: s.color || _defColor,
@@ -68,6 +76,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
         diskVolume: s.diskVolume || '',
         diskVolumes: Array.isArray(s.diskVolumes) ? [...s.diskVolumes] : (s.diskVolume ? [s.diskVolume] : []),
         winSource: s.winSource || 'auto', url: s.url || '',
+        uuid: typeof s.uuid === 'string' ? s.uuid : '',
         // 只接受字符串，避免历史脏数据（数字/undefined）让输入框回显异常
         win_pwd: typeof s.win_pwd === 'string' ? s.win_pwd : '',
         account: s.account || '',
@@ -101,6 +110,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
     this._tokenInput = '';
     this._volList = [];
     this._pveVolList = [];
+    this._komariNodes = [];
     // 草稿缓存：detail/list 点「应用」只写草稿区（不落盘），
     // 回到公共设置再点一次「应用」才真正调 widget.save()（见 handleSaveOrCreateWidget）
     this._draftConfig = null;
@@ -116,7 +126,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
     return (this.servers || []).filter(s => s.type === this._tab);
   }
   _setTab(k) {
-    this._tab = k === 'dsm' ? 'dsm' : k === 'win' ? 'win' : 'pve';
+    this._tab = k === 'dsm' ? 'dsm' : k === 'komari' ? 'komari' : k === 'win' ? 'win' : 'pve';
     this._view = 'list';
     this._editIdx = -1;
     this._selOpen = false;
@@ -142,6 +152,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
   // 当前实例属于哪一类接口（决定可监控项目）
   _capKey(s) {
     if (s.type === 'pve') return (s.qemuid || s.lxcid) ? 'pveGuest' : 'pveNode';
+    if (s.type === 'komari') return 'komari';
     return s.type === 'dsm' ? 'dsm' : 'win';
   }
   _capsOf(s) {
@@ -219,6 +230,36 @@ export class ServerMonitorConfig extends SunPanelPageElement {
             const _ifc = ((niR || {}).data || []).find(x => x.ip && x.ip !== '127.0.0.1');
             if (!_ifc) L.delete('ip');
             if (_info && _info.uptime == null) L.delete('uptime');
+          }
+        }
+      } else if (s.type === 'komari') {
+        // Komari：/api/nodes（静态信息，供节点下拉）+ /api/recent/<uuid>（最新上报，按能力裁剪可选项）
+        const h = (s.host || '').replace(/\/+$/, ''), uuid = String(s.uuid || '').trim();
+        if (h) {
+          const _hdr = await this._komariAuth();
+          const [nR, recR] = await Promise.all([
+            this._req(`${h}/api/nodes`, _hdr),
+            uuid ? this._req(`${h}/api/recent/${encodeURIComponent(uuid)}?hours=1`, _hdr) : Promise.resolve(null),
+          ]);
+          this._komariNodes = nR && Array.isArray(nR.data) ? nR.data : [];
+          const d = (Array.isArray(recR && recR.data) ? recR.data : []).reduce((a, b) => String((a && a.updated_at) || '') >= String(b.updated_at || '') ? a : b, null) || null;
+          if (!d) {
+            if (uuid) { L.delete('uptime'); R.delete('swap'); R.delete('load'); R.delete('network'); R.delete('traffic'); }
+          } else {
+            if (!(d.swap && parseFloat(d.swap.total) > 0)) R.delete('swap');
+            if (!(d.load && d.load.load1 != null)) R.delete('load');
+            if (!(d.network && (d.network.up != null || d.network.down != null))) R.delete('network');
+            if (!(d.network && (d.network.totalUp != null || d.network.totalDown != null))) R.delete('traffic');
+            if (d.uptime == null) L.delete('uptime');
+            const n = (this._komariNodes || []).find(x => String((x && x.uuid) || '') === uuid);
+            if (!n) ['version', 'kernel', 'arch', 'model', 'cores'].forEach(k => L.delete(k));
+            else {
+              if (!n.os) L.delete('version');
+              if (!n.kernel_version) L.delete('kernel');
+              if (!n.arch) L.delete('arch');
+              if (!n.cpu_name) L.delete('model');
+              if (!n.cpu_cores) L.delete('cores');
+            }
           }
         }
       } else if (s.type === 'pve') {
@@ -351,6 +392,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
     this._tokenInput = '';
     this._volList = [];
     this._pveVolList = [];
+    this._komariNodes = [];
     this._caps = null;
     this._capsLoading = !!(s.host || s.url);
     this._volCustom = '';
@@ -362,10 +404,10 @@ export class ServerMonitorConfig extends SunPanelPageElement {
   _addInst() {
     const list = this._tabInsts();
     if (list.length >= 7) return;
-    const base = this._tab === 'pve' ? 'Proxmox VE' : this._tab === 'dsm' ? '群晖' : 'Windows';
+    const base = this._tab === 'pve' ? 'Proxmox VE' : this._tab === 'dsm' ? '群晖' : this._tab === 'komari' ? 'Komari' : 'Windows';
     const color = ['#FF3B5F', '#FF9500', '#FFCC00', '#34C759', '#5AC8FA', '#5E5CE6', '#BF5AF2'][list.length % 7];
     // 新建实例时显式带上全部字段（含 win_pwd），避免字段缺失被当成「有值」或渲染出 undefined
-    this.servers.push({ type: this._tab, name: base + ' · ' + (list.length + 1), color, host: '', node: '', qemuid: 0, lxcid: 0, diskVolume: '', diskVolumes: [], winSource: 'auto', url: '', win_pwd: '', account: '', password: '', platformUrl: '', leftItems: [...DEFAULT_LEFT_ITEMS], rightItems: [...DEFAULT_RIGHT_ITEMS] });
+    this.servers.push({ type: this._tab, name: base + ' · ' + (list.length + 1), color, host: '', node: '', qemuid: 0, lxcid: 0, diskVolume: '', diskVolumes: [], winSource: 'auto', url: '', uuid: '', win_pwd: '', account: '', password: '', platformUrl: '', leftItems: [...DEFAULT_LEFT_ITEMS], rightItems: [...DEFAULT_RIGHT_ITEMS] });
     this.requestUpdate();
   }
   _delInst(idx) {
@@ -389,7 +431,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
     if (!s) return;
     s[key] = value;
     // 输入过程中防抖，避免每敲一个字符就打一轮接口
-    ['host', 'node', 'account', 'password', 'url', 'win_pwd', 'qemuid', 'lxcid'].indexOf(key) > -1 && this._metaDebounce();
+    ['host', 'node', 'account', 'password', 'url', 'win_pwd', 'qemuid', 'lxcid', 'uuid'].indexOf(key) > -1 && this._metaDebounce();
     this.requestUpdate();
   }
   _metaDebounce() {
@@ -494,6 +536,26 @@ export class ServerMonitorConfig extends SunPanelPageElement {
        </div>`;
   }
   _tokenTmpl() { return { placeholder: '{{token}}', fields: ['headers'], dataNodeKey: 'widgetConfig.' + this.spCtx.widgetInfo.widgetId + '_token_' + this._editIdx }; }
+  // Komari 节点下拉：由 _loadMeta 按「接口」自动加载；选值写入 uuid
+  _renderKomariPicker(s) {
+    const list = this._komariNodes || [];
+    return html`
+       <div class="form-group">
+        <label>节点（自动加载）</label>
+        ${list.length ? html`<select class="styled-input" @change="${t => this._patchInst('uuid', t.target.value)}">
+                  <option value="" .selected="${!String(s.uuid || '')}">请选择节点</option>
+                  ${list.map(n => html`<option value="${n.uuid}" .selected="${String(s.uuid || '') === String(n.uuid)}">${n.name || n.uuid}${n.os ? ' · ' + n.os : ''}</option>`)}
+                </select>` : html`<div class="ss-empty-tip">尚未获取到节点列表：填写「接口」后会自动加载（私有站点需先填密钥并保存）</div>`}
+       </div>`;
+  }
+  // Komari 请求头：本次输入框里的 Token 优先（还没落盘），否则读已保存的密钥，都没有就匿名访问公开站点
+  async _komariAuth() {
+    const _typed = String(this._tokenInput || '').trim();
+    if (_typed) return { Authorization: 'Bearer ' + _typed };
+    let saved = '';
+    try { saved = unwrapDataNode(await this.spCtx.api.dataNode.user.getByKey('widgetConfig', this.spCtx.widgetInfo.widgetId + '_token_' + this._editIdx)); } catch { /* 忽略：读不到密钥时按公开站点访问 */ }
+    return saved ? { Authorization: 'Bearer ' + saved } : null;
+  }
   _testHosts(host) {
     const list = parseHostList(host);
     const alt = list.length ? loopbackHostOf(list[0]) : '';
@@ -540,6 +602,25 @@ export class ServerMonitorConfig extends SunPanelPageElement {
             const perm = await this._req(`${this._hostUsed || first}/api2/json/access/permissions`, _hdr, _tmpl);
             msg += perm && perm.data ? ' · 令牌有效' : ' · 接口可访问但令牌权限不足（建议授予 PVEAuditor）';
           } else msg = _typed ? '连接失败：未获取到数据，请检查接口地址 / 端口 / 密钥内容' : '连接失败：未获取到数据。若尚未保存过密钥，请先填写上方「密钥」再测试（或点「应用」保存后重试）';
+        }
+      } else if (s.type === 'komari') {
+        if (!first || !String(s.uuid || '').trim()) msg = '请先填写「Komari 地址」并选择 / 填写「节点 UUID」';
+        else {
+          const _hdr = await this._komariAuth();
+          const raw = await this._req(`${first}/api/recent/${encodeURIComponent(String(s.uuid).trim())}?hours=1`, _hdr);
+          const d = (Array.isArray(raw && raw.data) ? raw.data : []).reduce((a, b) => String((a && a.updated_at) || '') >= String(b.updated_at || '') ? a : b, null) || null;
+          if (d) {
+            ok = true;
+            const ts = Date.parse(d.updated_at);
+            if (isFinite(ts) && Date.now() - ts > KOMARI_STALE_MS) msg = `连接成功，但该节点已 ${Math.round((Date.now() - ts) / 60000)} 分钟没有上报（agent 可能离线）`;
+            else {
+              const _ago = isFinite(ts) ? Math.round((Date.now() - ts) / 1000) : null;
+              msg = `连接成功 · 最近上报${_ago == null ? '' : _ago < 60 ? ' ' + _ago + ' 秒前' : ' ' + Math.round(_ago / 60) + ' 分钟前'}${this._tokenInput ? ' · 使用本次输入的 Token' : ''}`;
+            }
+          } else {
+            const nR = await this._req(`${first}/api/nodes`, _hdr);
+            msg = nR && nR.status === 'success' ? '接口可达，但该节点近 1 小时没有上报记录（请核对节点 UUID 或 agent 是否在线）' : '连接失败：未获取到数据，请检查地址 / Token（私有站点需填 API Token）';
+          }
         }
       } else if (s.type === 'dsm') {
         if (!first || !s.account || !s.password) msg = '请先填写「接口」「账号」「密码」';
@@ -729,6 +810,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
       const o = { type: s.type, name: s.name, color: s.color, leftItems: s.leftItems || [], rightItems: s.rightItems || [] };
       if (s.type === 'pve') { o.host = (s.host || '').replace(/\/+$/, ''); o.node = s.node; o.qemuid = s.qemuid; o.lxcid = s.lxcid; o.diskVolumes = selectedVolumes(s); o.diskVolume = o.diskVolumes[0] || ''; o.url = s.url; }
       else if (s.type === 'dsm') { o.host = (s.host || '').replace(/\/+$/, ''); o.account = s.account; o.password = s.password; o.diskVolumes = selectedVolumes(s); o.diskVolume = o.diskVolumes[0] || ''; o.url = s.url; }
+      else if (s.type === 'komari') { o.host = (s.host || '').replace(/\/+$/, ''); o.uuid = String(s.uuid || '').trim(); o.url = s.url; }
       else { const _w = normalizeWinUrl(s.url, s.winSource); o.url = _w; o.win_pwd = typeof s.win_pwd === 'string' ? s.win_pwd : ''; o.platformUrl = s.platformUrl; o.winSource = s.winSource || 'auto'; }
       return o;
     });
@@ -750,7 +832,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
   }
   _commitDraft() {
     this._draftConfig = this._buildConfig();
-    if (this._tokenInput && this._cur() && this._cur().type === 'pve') {
+    if (this._tokenInput && this._cur() && (this._cur().type === 'pve' || this._cur().type === 'komari')) {
       this._draftTokenMap[this._editIdx] = this._tokenInput;
     }
     this._draftDirty = true;
@@ -806,7 +888,7 @@ export class ServerMonitorConfig extends SunPanelPageElement {
     const insts = this._tabInsts();
     const _total = (this.servers || []).length;
     const _disabled = _total <= 1;
-    const _tabName = this._tab === 'pve' ? 'ProxmoxVE' : this._tab === 'dsm' ? '群晖' : 'Windows';
+    const _tabName = this._tab === 'pve' ? 'ProxmoxVE' : this._tab === 'dsm' ? '群晖' : this._tab === 'komari' ? 'Komari' : 'Windows';
     return html`
       <div class="container">
     <div class="ss-page-header">
@@ -826,6 +908,10 @@ export class ServerMonitorConfig extends SunPanelPageElement {
           <div class="ss-module-card ${this._view === 'list' && this._tab === 'win' ? 'on' : ''}" @click="${() => this._setTab('win')}">
             <svg class="ic" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M4 5.5l6.2-.9v6H4zM12 4.3l8-1.1v7.3h-8zM4 12.9h6.2v6L4 18zM12 12.9h8v7.1l-8-1.1z"/></svg>
       <span class="nm">Windows</span><span class="st">LiteMonitor\LibreHardwareMonitor</span>
+          </div>
+          <div class="ss-module-card ${this._view === 'list' && this._tab === 'komari' ? 'on' : ''}" @click="${() => this._setTab('komari')}">
+            <svg class="ic" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 14.5l3-3.5 2.5 2.5 4.5-5.5"/></svg>
+      <span class="nm">Komari</span><span class="st">Komari 监控探针</span>
           </div>
         </div>
         <div class="ss-view">
@@ -941,6 +1027,24 @@ export class ServerMonitorConfig extends SunPanelPageElement {
         <input type="number" name="pve_lxcid" .value="${s.lxcid}" @input="${t => this._patchInst('lxcid', t.target.value)}" placeholder="100 - 999999999" class="styled-input">
        </div>
 `)}
+       ` : s.type === 'komari' ? html`
+              ${this._sec('iface', '接口配置', html`
+              <div class="form-group">
+                <label for="komari_host">接口</label>
+                <input type="text" name="komari_host" .value="${s.host}" @input="${t => this._patchInst('host', t.target.value)}" placeholder="http://&lt;IP&gt;:&lt;Port&gt;" class="styled-input">
+              </div>
+              <div class="ss-field-hint">填写 Komari 服务端地址（同机部署请填 127.0.0.1）；节点列表会按地址自动加载，也可在下方直接填写节点 UUID。</div>
+              <div class="form-group">
+                <label for="komari_token">密钥（留空则不修改）</label>
+                <input type="text" name="komari_token" .value="${this._tokenInput}" @input="${t => this._tokenInput = t.target.value}" placeholder="可选，私有站点填 API Token，公开站点留空" class="styled-input">
+              </div>
+              ${this._renderKomariPicker(s)}
+              ${this._renderTestRow()}
+              <div class="form-group">
+                <label for="komari_uuid">节点 UUID</label>
+                <input type="text" name="komari_uuid" .value="${s.uuid}" @input="${t => this._patchInst('uuid', t.target.value)}" placeholder="选择节点后自动填入，也可手动填写" class="styled-input">
+              </div>
+       `)}
        ` : s.type === 'dsm' ? html`
               ${this._sec('iface', '接口配置', html`
               <div class="form-group">

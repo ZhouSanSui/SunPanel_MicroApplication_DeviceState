@@ -1,6 +1,6 @@
 # 设备状态墙 — Sun-Panel 微应用
 
-获取并展示多种设备运行状态的 Sun-Panel V2 微应用，支持 **Proxmox VE / 群晖 DSM / Windows** 三类数据源。
+获取并展示多种设备运行状态的 Sun-Panel V2 微应用，支持 **Proxmox VE / 群晖 DSM / Windows / Komari** 四类数据源。
 
 - 应用 ID：`zhousansui-device-state`
 - 应用名称：设备状态墙
@@ -105,12 +105,15 @@ server-status/
 | **Proxmox VE** | 支持节点（node）、虚拟机（qemu）、容器（lxc）三种视图 | `/api2/json/nodes/{node}/status`、`/storage`、`/network`、`/qemu/{id}/status/current`、`/lxc/{id}/status/current` |
 | **群晖 DSM** | 登录获取 sid 后并发拉取 | `auth.cgi`（登录）、`entry.cgi` × 7（Utilization / Core.Share / FileStation.List / Storage.CGI.Volume / DSM.Info / FileStation.Info / Core.Network.Interface） |
 | **Windows** | 三种数据源可手动指定或自动识别 | LiteMonitor `/api/snapshot`、LibreHardwareMonitor `/data.json`、通用 JSON |
+| **Komari** | 只用两个公开接口：填服务端地址后自动加载节点下拉，选节点即完成配置；站点设为私有时在「密钥」填 API Token（`Authorization: Bearer`），公开站点留空匿名访问 | `/api/nodes`（节点静态信息，按地址缓存 5 分钟）、`/api/recent/{uuid}?hours=1`（最新上报记录，取 `updated_at` 最新一条） |
 
 ### 可监控项目
 
 **左侧信息**：平台、主机名、内网 IP、运行时间、系统版本、内核版本、架构、型号、CPU 核心、序列号、固件版本
 
 **右侧指标**：CPU、内存、磁盘、网络、交换分区、负载、磁盘 IO、IO 等待、根分区、温度、流量、显卡，以及每个勾选磁盘卷独立的「磁盘(卷名)」
+
+**Komari 数据源**：左侧为主机名（节点名）、运行时间、系统版本、内核版本、架构、型号、CPU 核心；右侧为 CPU、内存、磁盘、网络（瞬时速率）、交换分区、负载、流量（累计上传 / 下载）。最新一条上报超过 10 分钟未更新时按「离线」提示。
 
 > 配置页会在打开实例详情时探测当前接口的实际能力，自动隐藏拿不到的项目；探测失败时回退到按类型预设的兜底表。
 

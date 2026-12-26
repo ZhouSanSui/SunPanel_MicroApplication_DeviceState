@@ -40,12 +40,16 @@ export const FALLBACK_LEFT_CAPS = {
   pveGuest: ['platform', 'hostname', 'uptime', 'model'],
   dsm: ['platform', 'hostname', 'uptime', 'ip', 'version', 'arch', 'model', 'serial', 'firmware'],
   win: ['platform', 'hostname', 'ip', 'uptime', 'arch', 'version', 'model'],
+  // Komari：静态信息取自 /api/nodes（无内网 IP 字段）
+  komari: ['platform', 'hostname', 'uptime', 'version', 'kernel', 'arch', 'model', 'cores'],
 };
 export const FALLBACK_RIGHT_CAPS = {
   pveNode: ['cpu', 'memory', 'disk', 'network', 'swap', 'load', 'diskio', 'iowait', 'rootfs'],
   pveGuest: ['cpu', 'memory', 'disk', 'network', 'swap', 'diskio'],
   dsm: ['cpu', 'memory', 'disk', 'network', 'temp'],
   win: ['cpu', 'memory', 'disk', 'network', 'diskio', 'traffic', 'temp', 'gpu'],
+  // Komari：上报记录自带瞬时速率与累计流量，没有磁盘 IO / 温度
+  komari: ['cpu', 'memory', 'disk', 'network', 'swap', 'load', 'traffic'],
 };
 // 实例切换动画（原「左右切换」因为配置层会把它规范化成 fade、实际永远选不中，已移除）
 export const SWITCH_MODES = [
@@ -58,5 +62,8 @@ export const SWITCH_MODES = [
 ];
 export const isSwitchMode = k => SWITCH_MODES.some(m => m.key === k);
 export const switchModeLabel = k => (SWITCH_MODES.find(m => m.key === k) || SWITCH_MODES[0]).label;
+
+// Komari：最新一条上报记录超过这个时长（毫秒）就按「离线」提示；Komari 记录粒度为分钟级，10 分钟足够宽容
+export const KOMARI_STALE_MS = 10 * 60 * 1000;
 
 export const PVE_DEFAULT_LEFT = ['cpu', 'memory', 'disk'];
